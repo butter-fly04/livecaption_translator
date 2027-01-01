@@ -37,6 +37,7 @@ except ImportError:
 from . import __version__, paths
 from .audio_capture import CaptureError, open_capture
 from .model_dialog import ModelDialog
+from .model_manager import guess_code
 from .caption_translators import ENGINES, SmartCaptionTranslator
 from .caption_ui import CaptionWindow
 from .settings_ui import F
@@ -235,9 +236,17 @@ def get_model_path(lang, config):
     return effective_models(config).get(lang)
 
 
+def spoken_language(code):
+    """"ru2" (a second Russian model) -> "ru"; "auto2" -> "auto"."""
+    return re.sub(r"\d+$", "", code or "") or code
+
+
 def rows_to_models(rows):
     out = {}
     for code, path in rows:
+        code = code or guess_code(path)
+        if not code:
+            raise ValueError(f"Type a language code for {path} (its name doesn't say)")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", code):
             raise ValueError(f"Language code '{code}': use letters and digits only (e.g. ru, zh, ja)")
         if code in out:
@@ -275,7 +284,7 @@ def make_translator(cfg, from_code, to_code):
     if to_code is None or cfg["translator_engine"] == "none":
         return None
     return SmartCaptionTranslator(
-        from_code, to_code, min_delay=cfg["translator_min_delay"],
+        spoken_language(from_code), to_code, min_delay=cfg["translator_min_delay"],
         engine=cfg["translator_engine"], api_key=cfg["translator_api_key"],
         url=cfg["translator_url"], fallback=cfg["translator_fallback"])
 
@@ -435,7 +444,8 @@ class LiveCaptionApp:
         ]
         models = [
             F("models", "Models", "rows", default=[[c, p] for c, p in SHERPA_MODELS.items()],
-              columns=[dict(title="Language code", width=10),
+              columns=[dict(title="Language code", width=10, optional=True,
+                            autofill=(1, guess_code)),
                        dict(title="Model folder", width=34, kind="path")],
               help="One row per spoken language. The folder is an extracted sherpa-onnx "
                    "streaming model (transducer, Paraformer or CTC — detected automatically; "
@@ -450,9 +460,10 @@ class LiveCaptionApp:
             F("language_pairs", "Pairs", "rows",
               default=[[n, s, t] for n, (s, t) in LANGUAGE_PAIRS.items()],
               columns=[dict(title="Name (optional)", width=20, optional=True),
-                       dict(title="Spoken (model code)", width=10),
+                       dict(title="Spoken (model code)", width=10, options_from="models"),
                        dict(title="Translate to", width=8)],
-              help="“Spoken” must match a code in Models. “Translate to” is the target "
+              help="“Spoken” lists the codes in Models. “auto” (multilingual models) works "
+                   "with every engine except MyMemory. “Translate to” is the target "
                    "language code your translation engine understands (en, de, zh, …). "
                    "A blank name becomes “spoken → target”."),
         ]
@@ -648,6 +659,8 @@ class LiveCaptionApp:
 
                 recognizer = make_recognizer(info, cfg)
                 stream = recognizer.create_stream()
+                # Multilingual models (Nemotron 3.5) read this; others ignore it.
+                stream.set_option("language", spoken_language(source))
 
             translator = make_translator(cfg, source, target)
             with self._rule_lock:
@@ -794,7 +807,14 @@ class LiveCaptionApp:
                 print(f"Translation error: {e}")
 
     def run(self):
-        self.window.run()
+        try:
+            self.window.run()
+        finally:
+            # shutdown() leaves through sys.exit, hence "finally". Exiting while a
+            # decode is running makes ONNX Runtime abort the process.
+            thread = getattr(self, "recognize_thread", None)
+            if thread is not None:
+                thread.join(timeout=10)
 
 
 def list_sources():

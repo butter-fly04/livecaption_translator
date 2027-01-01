@@ -22,7 +22,7 @@ import tempfile
 
 import requests
 
-from . import paths
+from . import hf_models, paths
 
 RELEASE_API = "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/asr-models"
 RELEASE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{}.tar.bz2"
@@ -40,6 +40,8 @@ def _entry(archive, title, lang, kind, size_mb):
 
 # Built-in fallback list (sizes are the archive sizes).
 BUILTIN = [
+    _entry("sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
+           "Multilingual · Nemotron 3.5 int8 (560 ms)", "", "transducer", 475),
     _entry("sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30",
            "Chinese · Zipformer int8 (2025-06-30)", "zh", "transducer", 133),
     _entry("sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01",
@@ -62,18 +64,19 @@ BUILTIN = [
 
 _LANGS = {"zh": "zh", "en": "en", "ru": "ru", "ko": "ko", "korean": "ko", "fr": "fr", "de": "de",
           "es": "es", "ar": "ar", "ja": "ja", "vi": "vi", "th": "th", "id": "id", "it": "it",
-          "pt": "pt", "tr": "tr", "uk": "uk", "pl": "pl", "nl": "nl", "hi": "hi"}
+          "pt": "pt", "tr": "tr", "uk": "uk", "pl": "pl", "nl": "nl", "hi": "hi", "bn": "bn", "fa": "fa"}
 _LANG_NAMES = {"zh": "Chinese", "en": "English", "ru": "Russian", "ko": "Korean", "fr": "French",
                "de": "German", "es": "Spanish", "ar": "Arabic", "ja": "Japanese", "vi": "Vietnamese",
                "th": "Thai", "id": "Indonesian", "it": "Italian", "pt": "Portuguese",
-               "tr": "Turkish", "uk": "Ukrainian", "pl": "Polish", "nl": "Dutch", "hi": "Hindi"}
+               "tr": "Turkish", "uk": "Ukrainian", "pl": "Polish", "nl": "Dutch", "hi": "Hindi", "bn": "Bengali", "fa": "Persian",
+               "ro": "Romanian", "auto": "Multilingual (auto)"}
 
 
 def _from_asset(asset):
     """A catalogue entry for a GitHub release asset, or None if it isn't a streaming model."""
     fname = asset["name"]
-    m = re.fullmatch(r"(sherpa-onnx-streaming-.+)\.tar\.bz2", fname)
-    if not m:
+    m = re.fullmatch(r"(sherpa-onnx-(?:streaming|nemo|nemotron)-.+)\.tar\.bz2", fname)
+    if not m or "streaming" not in fname or "non-streaming" in fname or "parakeet" in fname:
         return None
     stem = m.group(1)
     langs = []
@@ -88,7 +91,7 @@ def _from_asset(asset):
     else:
         lang = langs[0] if langs else ""
     low = stem.lower()
-    kind = "paraformer" if "paraformer" in low else "zipformer2_ctc" if "ctc" in low else "transducer"
+    kind = "paraformer" if "paraformer" in low else ("nemo_ctc" if "nemo" in low else "zipformer2_ctc") if "ctc" in low else "transducer"
     pretty = re.sub(r"^sherpa-onnx-streaming-", "", stem).replace("-", " ")
     digest = (asset.get("digest") or "")
     return dict(id=stem, name=pretty, lang=lang, kind=kind,
@@ -125,12 +128,60 @@ def catalog(live=True):
             entries, note = fetch_live_catalog(), "Live list from GitHub"
         except Exception:
             note = "Built-in list (couldn't reach GitHub)"
+        try:
+            have = {e["id"] for e in entries}
+            for repo in hf_models.list_repos():
+                short = repo.split("/")[-1]
+                if short not in have:
+                    code = guess_code(short)
+                    entries.append(dict(id=short, name=repo, lang=code, kind="hugging face",
+                                        size_mb=0, url="", sha256=None, hf=repo))
+            note += " + Hugging Face"
+        except Exception:
+            note += " (couldn't reach Hugging Face)"
     extra = user_catalog()
     return extra + entries, note
 
 
 def pretty_lang(code):
     return _LANG_NAMES.get(code, code or "multiple")
+
+
+_NAME_CODES = dict(_LANGS, russian="ru", bengali="bn", cantonese="yue", yue="yue")
+
+
+def guess_code(path):
+    """Language code from a model's folder or archive name: "auto" for multilingual
+    models, "" when the name doesn't say."""
+    low = os.path.basename(os.path.normpath(path)).lower()
+    found = {_NAME_CODES[t] for t in re.split(r"[-_.]", low) if t in _NAME_CODES}
+    if len(found) > 1 or re.search(r"nemotron-3\.5|multilingual|bilingual|trilingual", low):
+        return "auto"
+    return found.pop() if found else ""
+
+
+def _download_files(repo, out, progress, cancel):
+    files = hf_models.needed_files(repo)
+    if not files:
+        raise ValueError("No model files found in this repository")
+    total, done = sum(f[2] for f in files), 0
+    root = os.path.realpath(out)
+    for url, rel, _size in files:
+        target = os.path.realpath(os.path.join(out, rel))
+        if not target.startswith(root + os.sep):
+            raise ValueError(f"Unsafe path in repository: {rel}")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with requests.get(url, stream=True, timeout=30, headers={"User-Agent": _UA}) as r:
+            r.raise_for_status()
+            with open(target, "wb") as f:
+                for chunk in r.iter_content(1 << 16):
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    f.write(chunk)
+                    done += len(chunk)
+                    progress("download", done, total)
+        if _size and os.path.getsize(target) != _size:
+            raise ValueError(f"Incomplete download: {rel}")
 
 
 # ---------------------------------------------------------------- download
@@ -162,41 +213,44 @@ def download(entry, progress=None, cancel=None, validate=None, models_root=None)
     models_root = models_root or paths.models_dir()
     work = tempfile.mkdtemp(prefix=".download-", dir=models_root)
     try:
-        url = entry["url"]
-        archive = os.path.join(work, "model.archive")
-        h = hashlib.sha256()
-        with requests.get(url, stream=True, timeout=30, headers={"User-Agent": _UA}) as r:
-            r.raise_for_status()
-            total = int(r.headers.get("Content-Length") or 0) or int(entry.get("size_mb", 0) * 1e6)
-            free = shutil.disk_usage(models_root).free
-            if total and free < total * 2.2:
-                raise OSError(f"Not enough free space: need about {total * 2.2 / 1e6:.0f} MB, "
-                              f"have {free / 1e6:.0f} MB.")
-            done = 0
-            with open(archive, "wb") as f:
-                for chunk in r.iter_content(1 << 16):
-                    if cancel is not None and cancel.is_set():
-                        raise Cancelled()
-                    f.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    progress("download", done, total)
-        want = (entry.get("sha256") or "").lower()
-        if want and h.hexdigest() != want:
-            raise ValueError("The downloaded file is corrupt (checksum mismatch). Try again.")
-
-        progress("extract", 0, 0)
         out = os.path.join(work, "out")
         os.makedirs(out)
-        try:
-            with tarfile.open(archive, "r:*") as tar:
-                members = list(_safe_members(tar, out))
-                if hasattr(tarfile, "data_filter"):
-                    tar.extractall(out, members=members, filter="data")
-                else:
-                    tar.extractall(out, members=members)
-        except tarfile.TarError as e:
-            raise ValueError(f"Could not unpack the archive: {e}")
+        if entry.get("hf"):
+            _download_files(entry["hf"], out, progress, cancel)
+        else:
+            url = entry["url"]
+            archive = os.path.join(work, "model.archive")
+            h = hashlib.sha256()
+            with requests.get(url, stream=True, timeout=30, headers={"User-Agent": _UA}) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or 0) or int(entry.get("size_mb", 0) * 1e6)
+                free = shutil.disk_usage(models_root).free
+                if total and free < total * 2.2:
+                    raise OSError(f"Not enough free space: need about {total * 2.2 / 1e6:.0f} MB, "
+                                  f"have {free / 1e6:.0f} MB.")
+                done = 0
+                with open(archive, "wb") as f:
+                    for chunk in r.iter_content(1 << 16):
+                        if cancel is not None and cancel.is_set():
+                            raise Cancelled()
+                        f.write(chunk)
+                        h.update(chunk)
+                        done += len(chunk)
+                        progress("download", done, total)
+            want = (entry.get("sha256") or "").lower()
+            if want and h.hexdigest() != want:
+                raise ValueError("The downloaded file is corrupt (checksum mismatch). Try again.")
+
+            progress("extract", 0, 0)
+            try:
+                with tarfile.open(archive, "r:*") as tar:
+                    members = list(_safe_members(tar, out))
+                    if hasattr(tarfile, "data_filter"):
+                        tar.extractall(out, members=members, filter="data")
+                    else:
+                        tar.extractall(out, members=members)
+            except tarfile.TarError as e:
+                raise ValueError(f"Could not unpack the archive: {e}")
         if cancel is not None and cancel.is_set():
             raise Cancelled()
 

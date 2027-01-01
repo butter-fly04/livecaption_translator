@@ -149,12 +149,30 @@ class _Field:
             vars_.append(var)
             cell = ttk.Frame(self.table)
             cell.grid(row=r, column=i, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
-            ttk.Entry(cell, font=owner.theme.fonts["base"], textvariable=var,
-                      width=c.get("width", 12)).pack(side="left", fill="x", expand=True)
+            if c.get("options_from"):
+                box = ttk.Combobox(cell, font=owner.theme.fonts["base"], textvariable=var,
+                                   width=c.get("width", 12), state="readonly")
+                box.configure(postcommand=lambda b=box, k=c["options_from"]: b.configure(
+                    values=[r[0].get().strip() for r in owner.fields[k].row_vars
+                            if r[0].get().strip()]))
+                box.pack(side="left", fill="x", expand=True)
+            else:
+                ttk.Entry(cell, font=owner.theme.fonts["base"], textvariable=var,
+                          width=c.get("width", 12)).pack(side="left", fill="x", expand=True)
             if c.get("kind") == "path":
                 ttk.Button(cell, text="…", width=3, command=lambda v=var: self._browse(v)).pack(
                     side="left", padx=(px(4), 0))
             widgets.append(cell)
+        for i, c in enumerate(cols):
+            if c.get("autofill"):
+                src, guess = c["autofill"]
+
+                def fill(*_, into=vars_[i], origin=vars_[src], guess=guess):
+                    path = origin.get().strip()
+                    if not into.get().strip() and os.path.isdir(os.path.expanduser(path)):
+                        into.set(guess(path))
+                vars_[src].trace_add("write", fill)
+                fill()
         rm = ttk.Button(self.table, text="✕", width=3)
         rm.grid(row=r, column=len(cols), pady=(px(3), 0))
         widgets.append(rm)

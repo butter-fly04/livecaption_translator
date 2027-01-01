@@ -77,6 +77,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body: |
+            ## What's new in ${{ env.VERSION }}
+
+            - **Hugging Face model browser** — the **Settings → Speech models** downloader now lists streaming ASR models directly from Hugging Face (over 100 repositories), alongside the k2-fsa/sherpa-onnx GitHub releases. Model type and download size are filled in automatically.
+            - **Many more languages available for download** — a much wider range of streaming speech models can now be installed from inside the app, including **Persian (fa), Bengali (bn), Chinese (zh), English (en), Russian (ru), Spanish (es), French (fr), German (de), Italian (it), Portuguese (pt), Dutch (nl), Turkish (tr), Korean (ko), Indonesian (id), Japanese (ja), Arabic (ar), Vietnamese (vi), Thai (th), Hindi (hi)** and more, plus bilingual and multilingual models.
+            - **Multilingual models** — added the Nemotron 3.5 multilingual streaming model and an `auto` language code for multilingual/bilingual models. Multilingual models work with translation engines (except MyMemory).
+            - **Easier model setup** — language codes are guessed automatically from Hugging Face repo names, imported model folders, and downloaded models; Settings fills in the code for you and offers a dropdown of installed model codes for Language pairs.
+            - **Leaner Hugging Face downloads** — only the required model files (int8 preferred, plus tokens and external-data companions) are downloaded, with no need to unpack a full archive.
+            - **Optional `HF_TOKEN`** — set the `HF_TOKEN` environment variable to use a Hugging Face token for higher rate limits while browsing or downloading.
+            - **Cleaner shutdown** — the app waits for the recognition thread to stop before exiting, avoiding ONNX Runtime aborts on quit.
+
             ## Which file should I download?
 
             | Your system | Download |

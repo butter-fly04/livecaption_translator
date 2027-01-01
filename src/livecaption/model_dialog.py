@@ -9,6 +9,7 @@ ready. Uses the Settings window's theme.
 
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import ttk
 
@@ -89,8 +90,28 @@ class ModelDialog:
         self.win.geometry(f"{w}x{h}+{x}+{y}")
         self.win.minsize(px(560), px(420))
 
+        self.win_open = True
         threading.Thread(target=lambda: self.q.put(("catalog", mm.catalog())), daemon=True).start()
         self._poll()
+
+    def _load_details(self):
+        """Fill in type and size for Hugging Face rows, a few requests at a time."""
+        todo = [(i, e["hf"]) for i, e in enumerate(self.entries) if e.get("hf")]
+        stop = threading.Event()
+
+        def one(item):
+            i, repo = item
+            if stop.is_set() or not self.win_open:
+                return
+            try:
+                self.q.put(("details", (i,) + mm.hf_models.details(repo)))
+            except Exception as e:
+                if "429" in str(e):        # rate limited: asking more won't help
+                    stop.set()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for item in todo:
+                pool.submit(one, item)
 
     # ---- events ----
     def _picked(self, _e=None):
@@ -111,7 +132,7 @@ class ModelDialog:
         else:
             self._say("Pick a model from the list, or paste a link.", error=True)
             return
-        code = self.code.get().strip()
+        code = self.code.get().strip() or mm.guess_code(entry["id"])
         if not code:
             self._say("Type a language code first (for example ru, zh or ja).", error=True)
             return
@@ -144,6 +165,12 @@ class ModelDialog:
                         size = f"{e['size_mb']} MB" if e.get("size_mb") else ""
                         self.tree.insert("", "end", iid=str(i), values=(
                             mm.pretty_lang(e.get("lang", "")), e["name"], e.get("kind", ""), size))
+                    threading.Thread(target=self._load_details, daemon=True).start()
+                elif kind == "details":
+                    i, model_type, mb = data
+                    self.entries[i].update(kind=model_type, size_mb=mb)
+                    self.tree.set(str(i), "kind", model_type)
+                    self.tree.set(str(i), "size", f"{mb} MB")
                 elif kind == "progress":
                     phase, done, total = data
                     if phase == "download" and total:
@@ -185,4 +212,5 @@ class ModelDialog:
         if self.busy:
             self.cancel.set()           # Cancel button while downloading
             return
+        self.win_open = False
         self.win.destroy()
